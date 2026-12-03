@@ -88,7 +88,7 @@ FDS 返回值含 url,method,expires_time,obj_name,obj_key。先从 gen_fds_downl
 
 ```python
 from fds import download_fds_file
-path = download_fds_file(fds_value, destination="D:/Data/route.bin")
+path = download_fds_file(fds_value, destination="route.bin")
 ```
 
 独立 Session 不向文件站点附带健康 Cookie；限制大小、流式写目标目录临时文件并原子替换，错误不暴露签名 URL。离线测试不代表已成功在线取得预签名 URL。

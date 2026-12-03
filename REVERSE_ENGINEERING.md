@@ -21,7 +21,7 @@
 | 二进制健康/GPS | 69 schema、88版本路由，按原解析器端序/字段顺序实现 | 3份原始schema数值宽度矛盾严格拒绝，未用真实健康文件实测 |
 | 设备升级 | HY家族分帧/CRC/重组/响应离线codec | 不代表其他General/Eco/Huami家族，也未刷固件 |
 
-所有分析产物在工作区 `../analysis/reconstruction/`，新增 JADX JAR 位于 `D:/Software/jadx-headless-mcp/`。未启动 ADB、模拟器、App 或开发服务器；未执行真实云端写入、绑定、通知或 OTA。本轮原始个人配置、数据库和既有导出未改动。
+所有分析产物在工作区 `../analysis/reconstruction/`，新增 JADX JAR 位于本机 `<tools>/jadx-headless-mcp/`。未启动 ADB、模拟器、App 或开发服务器；未执行真实云端写入、绑定、通知或 OTA。本轮原始个人配置、数据库和既有导出未改动。
 
 ## 产物导航
 
@@ -72,7 +72,7 @@
 ## 证据锚点
 
 - REA APK声明：`ev_a69be3d43ffc7e761f6fa3d1eb89833708cd0d36ea4304efb3fa1bb18d278232`，保存在 `rea-package-4096.json`，解码manifest另存 `AndroidManifest.xml`。
-- REA归档图：`ev_2bcb523e1361573c84d276cc199cf6e7a3ef73f4293716aa067aa8b1eb2e1cf5`，完整bundle在 `D:/Data/NorthStarBuild/logs/xiaomi-apk-inventory-evidence.json`。节点/边/成员出现次数与ZIP成员数定义不同。
+- REA归档图：`ev_2bcb523e1361573c84d276cc199cf6e7a3ef73f4293716aa067aa8b1eb2e1cf5`，完整bundle在本地工作日志目录 `xiaomi-apk-inventory-evidence.json`。节点/边/成员出现次数与ZIP成员数定义不同。
 - Retrofit真实绑定：classes12.dex / `ekm$a.e` code_offset2135196、`g` 2130312；完整分支与注解默认值保留在索引。
 - JADX官方JAR SHA256：`6e5eacf500b64292bfb73c49797c1958f6ee44646e43e868039ae7feb573ff75`。
 - native为 **direct Ghidra静态fallback**，不是REA native成功调用；Windows集成provider未覆盖本次ARM64路径。已用现有Ghidra导出encrypt507 / compress197个文件内函数，含thunk和225 / 77个带警告函数。伪C不是准确原始C源码。
@@ -83,7 +83,7 @@
 全部测试只用合成数据、fake transport、离线字节向量和本地APK。Flask测试通过导入前注入假配置/不存在的临时DB，避免读真实配置或启动服务器。
 
 ```powershell
-$env:TEMP='D:/Data/NorthStarBuild/temp'
+$env:TEMP='<work-dir>/temp'
 $env:TMP=$env:TEMP
 python -W error::ResourceWarning -m unittest discover -s tests -q
 node --test tests/test_js_assets.cjs
@@ -95,10 +95,10 @@ python tools/recon.py source com.xiaomi.fit.fitness.parser.schema.BinarySchemaDe
 python tools/recon.py contracts --query getFDSDownloadUrl --limit 1
 ```
 
-完整提取/分块命令见专项报告。Java导出可断点续跑；显式选择D盘临时目录，按进程限制新增类数，避免大APK单进程堆不断增长。导出器不会运行目标APK。
+完整提取/分块命令见专项报告。Java导出可断点续跑；显式选择独立临时目录（不要放 C 盘默认 TEMP），按进程限制新增类数，避免大APK单进程堆不断增长。导出器不会运行目标APK。
 
 ```powershell
-python tools/decompile_apk.py ../sample/base.apk --out ../analysis/reconstruction/jadx --jar D:/Software/jadx-headless-mcp/jadx-headless-mcp-0.7.1-all.jar --jdk D:/Software/jdk-21.0.12.1+1 --temp D:/Data/NorthStarBuild/temp
+python tools/decompile_apk.py ../sample/base.apk --out ../analysis/reconstruction/jadx --jar <tools>/jadx-headless-mcp/jadx-headless-mcp-0.7.1-all.jar --jdk <jdk-21-home> --temp <work-dir>/temp
 ```
 
 首次静态交付Python 130项、Node 4项测试通过，当时只读云探测为ReadTimeout；未重试登录、发送验证码或执行真实写操作。完整请求范围下的真实全历史分页和数据完整性仍不能由离线测试证明。
