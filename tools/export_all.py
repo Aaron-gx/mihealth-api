@@ -42,12 +42,11 @@ for key in FITNESS_KEYS:
 
 # 2) 医疗
 try:
-    res = client.get_fitness_data_all("medical", 1, now, max_pages=500, full_history=True)
-    # medical 用专门端点
+    # Medical uses its own endpoint, not a fabricated fitness key.
     items, nk, pages = [], None, 0
     while pages < 500:
         r = client.call("data/get_medical_data_by_time",
-            {"data": J({"key":None,"startTime":1,"endTime":now,"reverse":True,"next_key":nk})})
+            {"data": J({"start_time":0,"end_time":now//1000,"reverse":True,"next_key":nk})})
         res2 = (r or {}).get("result") or {}
         items += res2.get("data_list") or []
         nk = res2.get("next_key"); pages += 1
@@ -60,7 +59,7 @@ try:
     items, nk, pages = [], None, 0
     while pages < 500:
         r = client.call("data/get_project_data_by_time",
-            {"data": J({"key":None,"startTime":1,"endTime":now,"reverse":True,"next_key":nk})})
+            {"data": J({"start_time":0,"end_time":now//1000,"limit":100,"reverse":True,"next_key":nk})})
         res2 = (r or {}).get("result") or {}
         items += res2.get("data_list") or []
         nk = res2.get("next_key"); pages += 1
@@ -79,12 +78,12 @@ try:
     items, nk, pages = [], None, 0
     while pages < 200:
         r = client.call("statistics/scan_sport_summary",
-            {"data": J({"startTime":1,"endTime":now,"next_key":nk})})
+            {"data": J({"granularity":"total","limit":1,"stats_type":"sport_stats_all","zone_offset":0,"next_key":nk})})
         res2 = (r or {}).get("result") or {}
-        items += res2.get("data_list") or []
+        items += res2.get("summaries") or []
         nk = res2.get("next_key"); pages += 1
         if not res2.get("has_more") or not nk: break
-    save("sport_summary", {"data_list": items})
+    save("sport_summary", {"summaries": items}, len(items))
 except Exception as e: print("[skip] sport_summary:", e, flush=True)
 
 # 6) 聚合日报
@@ -92,7 +91,7 @@ try:
     items, nk, pages = [], None, 0
     while pages < 200:
         r = client.call("data/get_aggregated_fitness_data_by_time",
-            {"data": J({"tag":"daily","key":None,"startTime":1,"endTime":now,"cursor":nk,"reverse":True})})
+            {"data": J({"tag":"daily_fitness","start_time":0,"end_time":now//1000,"limit":100,"next_key":nk,"reverse":True})})
         res2 = (r or {}).get("result") or {}
         items += res2.get("data_list") or []
         nk = res2.get("next_key"); pages += 1
@@ -106,7 +105,7 @@ for key in ["energy","steps","sleep","vitality","pai"]:
         items, nk, pages = [], None, 0
         while pages < 200:
             r = client.call("statistics/get_stat_data_by_time",
-                {"data": J({"tag":"daily","key":key,"next_key":nk,"startTime":1,"endTime":now,"limit":50,"reverse":True})})
+                {"data": J({"tag":"daily","key":key,"next_key":nk,"limit":50,"reverse":True})})
             res2 = (r or {}).get("result") or {}
             items += res2.get("data_list") or []
             nk = res2.get("next_key"); pages += 1
@@ -116,7 +115,7 @@ for key in ["energy","steps","sleep","vitality","pai"]:
 
 # 8) 类别与水位等元数据
 try:
-    save("meta_sport_categories", client.call("data/get_sport_category_list",{"data":"{}"}))
+    save("meta_sport_categories", client.call("data/get_sport_category_list",{"data":J({"limit":100})}))
     save("meta_max_watermark", client.call("data/get_max_watermark",{"data":J({"type":0})}))
 except Exception as e: print("[skip] meta:", e, flush=True)
 

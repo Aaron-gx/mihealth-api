@@ -2,11 +2,21 @@
 
 小米运动健康（`com.mi.health`，Mi Fitness）个人健康数据工具。
 
+2026-11-10 已按完整 APK 补建逆向索引和核心协议实现，入口见 [全量分析报告](REVERSE_ENGINEERING.md) 与 [修订协议](API.md)。当前有 118 个固定云端绑定、设备二进制/HY OTA 离线解析、B-163 原生加密兼容实现；106,581 类、542 HTTP 声明及全部内置 JS 另有可检索产物。**这些不是全功能在线验收结论**：2026-11-10的云探测曾超时；2026-11-11已成功只读查询八个产品分类，设备互操作仍需对应硬件。
+
 把**自己账号**里的健康数据同步到本地，提供 HTTP 接口与数据看板：
 账号登录换取访问凭据 → 按时间窗/增量拉取 → SQLite 归档 → 多维查询与可视化。
 
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![python](https://img.shields.io/badge/python-3.9%2B-blue)](#)
+
+## 新增可用入口（2026-11-11）
+
+看板下方“小米健康 · 功能中心”现已接入更多指标、饮食记录、食物搜索、训练计划、运动路线及详情、体重计划、医疗和健康项目。查询分为本地镜像与云端，可导出当前记录CSV；饮食/医疗/项目可选近7/30/90天。错误保留上次记录，结果显示来源、时间及是否仅显示部分。
+
+接口为 `GET /api/features/<section>`；section可选latest/diet/food/training/routes/route_detail/weight_plan/medical/project。食物传q，路线详情传id，refresh=1强制云查询。训练无计划时明确显示，路线采用实测可用的10条分页。该只读入口不会执行健康数据上传、删除、设备控制或固件写入。
+
+这些能力已同时接入邻接NorthStar工作站的Web健康页、原生Android源码和 `health.xiaomi` Agent工具；七类快照经既有健康同步流分发。食物搜索与路线详情需要接收请求的工作站具有小米会话，不能仅凭快照查询。功能接入与APK设备功能的完整复原是不同验收范围。
 
 ## 用途
 
@@ -34,13 +44,13 @@
 | 周期数据 | 睡眠（深睡/浅睡/REM 分期）、PAI、VO2 Max、体重、经期 |
 | 医疗/项目 | ECG 等医疗记录、睡眠节律、睡眠日记 |
 | 运动 | 记录（9 种类型）× 79 项跑步指标（跑姿/成绩预测/心率区间/训练负荷）、汇总、类别表 |
-| 饮食/体重管理 | 饮食记录、食物库、饮食建议、减重计划（接口已通，本账号无数据） |
+| 饮食/体重管理 | 功能中心可查饮食记录、食物库和体重管理配置；其余写接口仍为合同与离线绑定 |
 | 摘要 | 每日目标达成（步数/热量/活动/站立 达成率） |
 | 多维查询 | 按数据键 / 时间窗 / 数据源 / 运动类型 / 去重开关，服务端聚合与 CSV 导出 |
 | 统计/增量 | `daily_fitness` 统计、watermark 增量锚点与通用水位流 |
 | 其它 | 亲友数据、登录态刷新、第三方授权通道 |
 
-- 17 种数据键（CloudKey 全集）× 30+ 端点 × 全量历史翻页
+- 17 种 CloudKey；六服务 118 个固定端点绑定、73 个 DTO 别名模型；时间窗口与水位分页
 - 交付三件：Python 客户端、Flask HTTP 网关、Web 看板
 - 凭证隔离：`config.json` 已 `.gitignore`，不进版本库
 
@@ -178,7 +188,7 @@ adb shell su -c "sqlite3 /data/data/com.mi.health/app_webview/Default/Cookies \
 
 | 项 | 说明 |
 |---|---|
-| 记录单位 | 记录的 `time`/`start_time`/`bedtime` 等是**秒**；接口入参 `startTime/endTime` 是**毫秒**（轨迹库 `start_time` 例外，是毫秒） |
+| 记录单位 | 旧健康云 wire 使用 `start_time/end_time` 秒；便捷客户端 `*_ms` 入参仍为毫秒，内部换算。Stat 可选窗口单位未确认，轨迹库不自动套用此规则 |
 | 值是增量 | `steps`/`calories` 的 value 是**该分钟增量**，不是当日累计；聚合请自行累加或用 `/api/agg` |
 | 睡眠分期 | 分段 `items[].state`：**2=深睡、3=浅睡、4=REM**（用摘要 `sleep_deep/light/rem_duration` 反向核对确认） |
 | 睡分期时长 | `sleep_deep_duration` 等字段单位是**分钟**，`duration` 与 `bedtime→wake` 差值是**秒** |
@@ -190,10 +200,10 @@ adb shell su -c "sqlite3 /data/data/com.mi.health/app_webview/Default/Cookies \
 
 | 项 | 状态 |
 |---|---|
-| `healthapp/service/gen_download_url`（FDS 预签名下载） | 服务端断连，未打通；轨迹文件下载暂不可用 |
-| `data/get_latest_fitness_data` | 参数按 bean 对齐仍返回 `-8`；用 `by_time` + `order=desc&limit=1` 等价替代 |
-| `statistics/get_stat_data_by_time` | 参数对齐后仍为空集，本账号无对应功能数据 |
-| GPS 轨迹 / 饮食记录 | 接口齐备，但本账号云端无数据（未开 GPS / 未用饮食记录） |
+| 在线云端验证 | 本轮只读请求发生 ReadTimeout，未获得有效响应；不能判断账号最新数据或服务端可用性 |
+| latest / 饮食汇总 / FDS | 已修正 params、key_list、did/timestamp 及 FDS 签名前缀；离线测试通过，线上待验证 |
+| Stat 时间窗口 | APK 实际调用省略起止时间，显式窗口单位未确认 |
+| 设备与动态功能 | HY OTA/B-163/schema 是离线实现，未配对/升级；其余 OTA 家族、NFC/支付、动态下发内容未全功能验收 |
 
 ## 请求签名与加密
 
@@ -212,7 +222,7 @@ Cookie: cUserId=...; serviceToken=<长token>; locale=zh_cn
 | 现象 | 结论 |
 |---|---|
 | `nextKey` 分页无效 | 服务端认 `next_key`（snake_case）；`nextKey` 静默忽略导致同页重复 |
-| `startTime=0` + nextKey | 游标冻结重复同页；全量需用近期 startTime + next_key 回溯 |
+| 旧 camelCase 时间探测 | 不能用于证明正确 wire 下忽略范围；现在发送完整请求窗口，重复游标标为不完整 |
 | `.hlth` cookie `serviceToken=miothealth` | sid 标记；真实 token 在 `sts-hlth` 域 |
 | 同分钟多条 | 分页重叠 + 多 sid 源 → 按 `(sid,time)` 去重取最大 |
 
@@ -232,7 +242,12 @@ tools/
   export_all.py           # 全量导出 JSON
   dump_tokens.js          # Frida hook 现场抓 token
 API.md               # 接口文档
-NOTES.md             # 接口与数据结构笔记
+NOTES.md             # 逆向记录索引
+cloud_api.py         # 六服务118固定绑定、73 DTO字段别名
+fds.py               # 无健康Cookie的独立流式文件下载
+device_protocol.py   # schema/GPS/HY OTA离线协议
+native_crypto.py     # B-163完整共享点与限长zlib解压
+REVERSE_ENGINEERING.md # 全量范围、证据、测试与未解项
 config.example.json  # 凭据模板
 ```
 

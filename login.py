@@ -12,7 +12,7 @@
    ```
 
 2. **账号密码**（首次登录）：SDK 里 `XMPassport.loginByPassword` 的实现——
-   `hash = MD5( MD5(password).upper() ).upper()`，POST `serviceLoginAuth2`
+   `hash = MD5(password).upper()`，POST `serviceLoginAuth2`
    带 `user/hash/sid/_sign/qs/callback`，可能要求验证码（`icode`）或二次验证。
    成功后拿到 `pass_token`，之后走免密路径即可（passToken 有效期约 1~2 个月）。
 
@@ -58,7 +58,8 @@ def _req(session, method, url, tries=3, **kw):
             return getattr(session, method)(url, **kw)
         except requests.RequestException as e:
             last = e
-            time.sleep(1 + attempt)
+            if attempt + 1 < tries:
+                time.sleep(1 + attempt)
     raise LoginError(f"网络请求失败（{tries} 次）：{type(last).__name__}: {last}")
 
 
@@ -150,8 +151,9 @@ def exchange_pass_token(pass_token, cuser_id, user_id, sid=SID_HEALTH, proxies=N
 
 def new_login_session(proxies=None, device_id=None):
     """建立带 sdkVersion/deviceId cookie 的会话；验证码/2FA 流程需要复用它。"""
-    s = _session(proxies, device_id or _device_id())
-    s.__dict__["_mih_device_id"] = md5_upper(device_id or _device_id())
+    device_id = device_id or _device_id()
+    s = _session(proxies, device_id)
+    s.__dict__["_mih_device_id"] = md5_upper(device_id)
     return s
 
 
@@ -205,6 +207,8 @@ def login_with_password(username, password, sid=SID_HEALTH, captcha=None, ick=No
         if not token:
             m = re.search(r"serviceToken=([^;]+)", r3.headers.get("Set-Cookie", ""))
             token = m.group(1) if m else None
+    if not token:
+        raise LoginError("STS 回调未返回 serviceToken", raw={"stage": "password_sts"})
     return {"ssecurity": j2.get("ssecurity"), "service_token": token,
             "cuser_id": j2.get("cUserId"), "user_id": j2.get("userId"),
             "pass_token": j2.get("passToken"), "sid": sid, "ts": int(time.time())}
@@ -340,6 +344,8 @@ def finish_2fa(session, code, context, flag=4, sid=SID_HEALTH, locale="zh_CN"):
         if not token:
             m = re.search(r"serviceToken=([^;]+)", r4.headers.get("Set-Cookie", ""))
             token = m.group(1) if m else None
+    if not token:
+        raise LoginError("STS 回调未返回 serviceToken", raw={"stage": "2fa_sts"})
     return {"ssecurity": j3.get("ssecurity"), "service_token": token,
             "cuser_id": j3.get("cUserId") or session.cookies.get("cUserId"),
             "user_id": j3.get("userId") or session.cookies.get("userId"),
@@ -360,7 +366,8 @@ def save_session(cfg_path, session, keep=None):
     cfg = {}
     if cfg_path and os.path.exists(cfg_path):
         try:
-            cfg = json.load(open(cfg_path, encoding="utf-8"))
+            with open(cfg_path, encoding="utf-8") as f:
+                cfg = json.load(f)
         except Exception:
             cfg = {}
     cfg["ssecurity"] = session.get("ssecurity") or cfg.get("ssecurity")
