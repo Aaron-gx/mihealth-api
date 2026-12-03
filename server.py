@@ -27,9 +27,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from flask import Flask, jsonify, request, send_from_directory
 
-from mihealth_client import (AuthError, MiHealthClient, SCALAR_FIELDS,
+from mihealth_client import (ApiError, AuthError, MiHealthClient, SCALAR_FIELDS,
                              client_from_config, load_config)
 from store import Store
+from health_features import query_feature, failed, SECTIONS
 
 app = Flask(__name__, static_folder=None)
 CFG = load_config()
@@ -49,6 +50,13 @@ except Exception as e:                                          # pragma: no cov
     print(f"[store] cannot open {DB_PATH}: {e}", flush=True)
 
 _cache, _sync_job = {}, {"running": False, "started": None, "result": None}
+
+
+@app.errorhandler(ApiError)
+def api_cloud_error(error):
+    # Do not serialize the server response (which may contain health data).
+    status = 401 if isinstance(error, AuthError) else 502
+    return jsonify({"ok": False, "err": str(error), "code": getattr(error, "code", None)}), status
 
 
 def cached(key, ttl_ms, fn):
@@ -110,6 +118,29 @@ def index():
 @app.route("/vendor/<path:f>")
 def vendor(f):
     return send_from_directory(os.path.join(HERE, "static"), f)
+
+
+@app.route("/api/features/<section>")
+def api_features(section):
+    if section not in SECTIONS:
+        return jsonify({"error": "未知健康功能"}), 404
+    # Give interactive reads their own bounded Session; keep login and bulk sync
+    # transport settings independent. Tests can still inject a non-network fake.
+    reader = MiHealthClient(client.security, client.service_token, client.cuser,
+                            host=client.base, time_diff=client.time_diff, proxies=client.http.proxies,
+                            timeout=(4, 8), max_retries=0) if isinstance(client, MiHealthClient) else client
+    try:
+        result = query_feature(reader, section, request.args.to_dict(), mirror=DB_PATH)
+        response = jsonify(result)
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+    except ValueError as error:
+        return jsonify({"error": str(error), "code": "INVALID_INPUT"}), 400
+    except Exception as error:
+        return jsonify(failed(section, error)), 502
+    finally:
+        if reader is not client:
+            reader.http.close()
 
 
 # ---------- 登录 / 会话管理 ----------
@@ -334,7 +365,7 @@ def api_sync_run():
             import sync as sync_mod
             importlib.reload(sync_mod)
             S = sync_mod.Syncer(DB_PATH, workers=2, min_interval=0.5,
-                                refresh=sync_mod.try_refresh)
+                                refresh=sync_mod.make_refresh(CFG_PATH))
             n = S.incremental(hours=72)
             S.db.close()
             _sync_job["result"] = {"ok": True, "rows": n}
@@ -597,7 +628,7 @@ def api_sport_types():
         return jsonify({"ok": True, "types": _store.keys_of("sport"),
                         "sources": _store.sources("sport")})
     return jsonify(call_paged("data/get_sport_records_by_time",
-                              lambda nk: {"startTime": 1, "endTime": ms_now(),
+                              lambda nk: {"start_time": 0, "end_time": ms_now() // 1000,
                                           "next_key": nk, "limit": 100, "reverse": True},
                               "sport_records", max_pages=1))
 
@@ -668,7 +699,12 @@ def api_watermark_feed(family):
     sub, field, wtype = spec
     wm = _ms("wm")
     if not wm:
-        return jsonify({"ok": True, "cursor": client.get_max_watermark(wtype),
+        if family == "project":
+            result = client.call("data/get_max_project_data_watermark", {})
+            cursor = ((result or {}).get("result") or {}).get("watermark") or 0
+        else:
+            cursor = client.get_max_watermark(wtype)
+        return jsonify({"ok": True, "cursor": cursor,
                         "items": [], "note": "no wm given: cursor seeded at head"})
     items, new_wm, more = client.sync_by_watermark(sub, field, wm,
                                                    max_pages=_ms("pages", 50))
@@ -683,7 +719,7 @@ def J(x):
 
 
 def call_paged(sub, mk_params, list_field, max_pages=100):
-    items, nk = [], None
+    items, nk, seen = [], None, set()
     for _ in range(max_pages):
         r = client.call(sub, {"data": J(mk_params(nk))})
         res = (r or {}).get("result") or {}
@@ -691,6 +727,10 @@ def call_paged(sub, mk_params, list_field, max_pages=100):
         nk = res.get("next_key")
         if not res.get("has_more") or not nk:
             return {"ok": True, "items": items, "has_more": False}
+        if nk in seen:
+            return {"ok": True, "items": items, "has_more": True,
+                    "incomplete_reason": "cloud cursor did not advance"}
+        seen.add(nk)
     return {"ok": True, "items": items, "has_more": True}
 
 
@@ -701,14 +741,32 @@ def _ms(arg, default=None):
 
 @app.route("/api/fitness/<key>")
 def api_fitness(key):
-    """Raw minute data straight from the cloud (?start=&end=)."""
-    start = _ms("start", 0)
-    end = _ms("end", ms_now())
-    res = client.get_fitness_data_all(key, start, end, max_pages=_ms("pages", 400),
-                                      full_history=start <= 0 or request.args.get("full") == "1")
+    """Minute data for one key (?start=&end=&pages=&full=&limit=).
+
+    DB first. Live calls default to the last 24h — a bare `start=0` used to
+    walk up to 400 pages of history and hang until client timeout (issue #1):
+    only `start<=0` or `full=1` now walks the whole history, `pages` defaults
+    to 4, and `limit` actually truncates the output.
+    """
+    now = ms_now()
+    start = _ms("start", now - DAY)
+    end = _ms("end", now)
+    limit = _ms("limit")
+    full = start <= 0 or request.args.get("full") == "1"
+
+    if _store is not None:
+        rows = _store.rows("fitness", key, None if full else start, end,
+                           limit=limit, order="desc")
+        return jsonify({"ok": True, "key": key, "count": len(rows),
+                        "items": rows, "source": "db"})
+
+    res = client.get_fitness_data_all(key, start, end, max_pages=_ms("pages", 4),
+                                      full_history=full)
     if res is None:
         return jsonify({"ok": False, "err": "null"})
     items = res["data_list"]
+    if limit:
+        items = items[:int(limit)]
     return jsonify({"ok": True, "key": key, "count": len(items),
                     "items": items, "has_more": res.get("has_more")})
 
@@ -718,7 +776,7 @@ def api_medical():
     start = _ms("start", 0); end = _ms("end", ms_now())
     key = request.args.get("key") or None
     return jsonify(call_paged("data/get_medical_data_by_time",
-                              lambda nk: {"key": key, "startTime": max(1, start), "endTime": end,
+                              lambda nk: {"key": key, "start_time": max(0, start // 1000), "end_time": end // 1000,
                                           "reverse": True, "next_key": nk}, "data_list"))
 
 
@@ -727,18 +785,21 @@ def api_project():
     start = _ms("start", 0); end = _ms("end", ms_now())
     key = request.args.get("key") or None
     return jsonify(call_paged("data/get_project_data_by_time",
-                              lambda nk: {"key": key, "startTime": max(1, start), "endTime": end,
-                                          "reverse": True, "next_key": nk}, "data_list"))
+                              lambda nk: {"key": key, "start_time": max(0, start // 1000), "end_time": end // 1000,
+                                          "reverse": True, "next_key": nk, "limit": 100}, "data_list"))
 
 
 @app.route("/api/stat/<key>")
 def api_stat(key):
     tag = request.args.get("tag", "daily")
-    start = _ms("start", 0); end = _ms("end", ms_now())
+    # APK SleepStatDataRequest omits its nullable start/end. Their wire unit is
+    # not established by that call site; preserve raw values only when explicit.
+    if "start" in request.args or "end" in request.args:
+        return jsonify({"ok": False, "err": "stat uses explicit wire start_time/end_time; their unit is unverified"}), 400
+    bounds = {k: _ms(k) for k in ("start_time", "end_time") if request.args.get(k) not in (None, "")}
     return jsonify(call_paged("statistics/get_stat_data_by_time",
-                              lambda nk: {"tag": tag, "key": key, "next_key": nk,
-                                          "startTime": max(1, start), "endTime": end,
-                                          "limit": 50, "reverse": True}, "data_list"))
+                              lambda nk: dict(bounds, tag=tag, key=key, next_key=nk,
+                                              limit=50, reverse=True), "data_list"))
 
 
 @app.route("/api/aggregated")
@@ -747,16 +808,28 @@ def api_aggregated():
     key = request.args.get("key") or None
     start = _ms("start", 0); end = _ms("end", ms_now())
     return jsonify(call_paged("data/get_aggregated_fitness_data_by_time",
-                              lambda nk: {"tag": tag, "key": key, "startTime": max(1, start),
-                                          "endTime": end, "cursor": nk, "reverse": True}, "data_list"))
+                              lambda nk: {"tag": tag, "key": key, "start_time": max(0, start // 1000),
+                                          "end_time": end // 1000, "next_key": nk, "limit": 100,
+                                          "reverse": True}, "data_list"))
 
 
 @app.route("/api/sport_summary")
 def api_sport_summary():
-    start = _ms("start", 0); end = _ms("end", ms_now())
+    # GetSportSummary constructor defaults from the APK, including total=1.
+    category = request.args.get("category")
+    granularity = request.args.get("granularity", "total")
+    params = {"granularity": granularity,
+              "limit": _ms("limit", 1 if granularity == "total" else 100),
+              "stats_type": request.args.get("stats_type", "sport_stats_category" if category else "sport_stats_all"),
+              "zone_offset": _ms("zone_offset", 0)}
+    if category:
+        params["category"] = category
+    for key in ("start", "end"):
+        value = _ms(key)
+        if value is not None:
+            params[key + "_time"] = value // 1000
     return jsonify(call_paged("statistics/scan_sport_summary",
-                              lambda nk: {"startTime": max(1, start), "endTime": end,
-                                          "next_key": nk}, "data_list"))
+                              lambda nk: dict(params, next_key=nk), "summaries"))
 
 
 @app.route("/api/max_watermark")
@@ -773,22 +846,86 @@ def api_watermark(key):
 
 @app.route("/api/latest")
 def api_latest():
-    keys = (request.args.get("keys") or ",".join(SCALAR_FIELDS)).split(",")
-    return jsonify(client.get_latest_fitness_data([(k, 1) for k in keys]))
+    """每键最新一条。库优先；未命中的键并发走 get_fitness_data_by_time 反查
+    （get_latest_fitness_data 的参数形态云端实测恒拒 -8，issue #1）。
+    统一输出 {key, time, sid, parsed}，20s 缓存。"""
+    keys = [k for k in (request.args.get("keys") or ",".join(SCALAR_FIELDS)).split(",") if k]
+    return jsonify(cached("latest:" + ",".join(keys), 20000, lambda: _latest_payload(keys)))
+
+
+def _latest_payload(keys):
+    out = {}
+
+    def from_db(k):
+        if _store is None:
+            return None
+        rows = _store.rows("fitness", k, limit=1, order="desc")
+        return rows[0] if rows else None
+
+    def from_cloud(k):
+        end = ms_now()
+        res = client.get_fitness_data_by_time(k, end - DAY, end, reverse=True)
+        # by_time returns the full envelope; records live in result.data_list
+        batch = ((res or {}).get("result") or {}).get("data_list") or []
+        if not batch:
+            return None
+        try:
+            inner = json.loads(batch[0].get("value") or "{}")
+        except Exception:
+            inner = {}
+        inner["_t"] = batch[0].get("time")
+        inner["_sid"] = batch[0].get("sid")
+        return inner
+
+    pending = []
+    for k in keys:
+        row = from_db(k)
+        if row is None:
+            pending.append(k)
+        else:
+            out[k] = {"key": k, "time": row.get("_t"), "sid": row.get("_sid"),
+                      "parsed": {x: v for x, v in row.items() if not x.startswith("_")}}
+
+    if pending and _store is not None:
+        # Live reads only for keys the db has not seen yet; keep them concurrent.
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(len(pending), 8)) as pool:
+            for k, row in zip(pending, pool.map(from_cloud, pending)):
+                if row is not None:
+                    out[k] = {"key": k, "time": row.get("_t"), "sid": row.get("_sid"),
+                              "parsed": {x: v for x, v in row.items() if not x.startswith("_")}}
+    elif pending:
+        for k in pending:
+            row = from_cloud(k)
+            if row is not None:
+                out[k] = {"key": k, "time": row.get("_t"), "sid": row.get("_sid"),
+                          "parsed": {x: v for x, v in row.items() if not x.startswith("_")}}
+    return {"ok": True, "items": out}
 
 
 @app.route("/api/sport_categories")
 def api_sport_cat():
-    return jsonify(client.call("data/get_sport_category_list", {"data": "{}"}))
+    params = {"limit": _ms("limit", 100)}
+    if request.args.get("next_key"):
+        params["next_key"] = request.args["next_key"]
+    return jsonify(client.call("data/get_sport_category_list", {"data": J(params)}))
 
 
 @app.route("/api/relatives/<sub>")
 def api_relatives(sub):
+    if sub not in ("fitness_data", "latest_data", "aggregated_data"):
+        return jsonify({"ok": False, "err": "unknown relatives endpoint"}), 404
     start = _ms("start", 0); end = _ms("end", ms_now())
-    params = {"startTime": max(1, start), "endTime": end, "reverse": True}
-    tgt = request.args.get("target")
-    if tgt:
-        params["target"] = tgt
+    tgt = request.args.get("relative_uid") or request.args.get("target")
+    if not tgt:
+        return jsonify({"ok": False, "err": "relative_uid (or target) is required"}), 400
+    if sub == "latest_data":
+        return jsonify(client.call("relatives/get_latest_data", {"data": J({"relative_uid": tgt})}))
+    params = {"start_time": max(0, start // 1000), "end_time": end // 1000,
+              "reverse": True, "relative_uid": tgt, "limit": _ms("limit", 100)}
+    for key in ("key", "tag"):
+        if request.args.get(key):
+            params[key] = request.args[key]
     return jsonify(call_paged(f"relatives/get_{sub}",
                               lambda nk: dict(params, next_key=nk), "data_list"))
 
